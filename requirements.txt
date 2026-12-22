@@ -1,0 +1,9 @@
+# GPU (Kaggle T4): huấn luyện và dự đoán
+torch
+transformers>=4.57
+accelerate
+peft
+bitsandbytes
+opencv-python-headless
+numpy
+pyyaml

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv*/
+runs/
+preds/
+results/
+third_party/mods_evaluation/
+third_party/.venv-mods/
