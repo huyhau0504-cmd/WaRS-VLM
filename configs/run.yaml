@@ -1,7 +1,7 @@
 # Cấu hình chạy trên Kaggle (tools/kaggle_run.py). Sửa file này, push lên main, rồi Save Version trên Kaggle.
-name: qwen3vl8b_lora2          # thư mục kết quả /kaggle/working/runs/<name>
+name: qwen3vl8b_lora2_v2          # thư mục kết quả /kaggle/working/runs/<name>
 pip: ["transformers>=4.57", "accelerate", "peft", "bitsandbytes"]
 train_hours: 6.0               # giới hạn thời gian huấn luyện (dừng an toàn, vẫn lưu adapter_best)
-train_args: ["--epochs", "3", "--lora-layers", "2", "--lora-r", "16", "--lr", "2e-4"]
+train_args: ["--epochs", "3", "--lora-layers", "2", "--lora-r", "16", "--lr", "5e-5", "--warmup", "50"]
 predict_args: ["--batch", "8", "--time-n", "10"]
 sequences_file: configs/mods_vlm_subset.txt   # 12 sequence MODS (1161 khung), cùng tập con với bảng VLM của WaRS

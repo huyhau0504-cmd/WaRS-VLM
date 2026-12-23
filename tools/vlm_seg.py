@@ -109,7 +109,7 @@ def mods_frames(root, seq_ids):
 
 
 # ---------------------------------------------------------------- mô hình
-def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, four_bit=True, device_map=None):
+def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None, four_bit=True, device_map=None):
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
     kw = {"dtype": torch.float16, "device_map": device_map or {"": 0}}
@@ -119,10 +119,10 @@ def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, four_bit=True, 
                                                        bnb_4bit_use_double_quant=True)
     model = Qwen3VLForConditionalGeneration.from_pretrained(model_id, **kw)
     processor = AutoProcessor.from_pretrained(model_id, size=PIXELS)
-    return attach_lora(model, adapter, lora_layers, lora_r), processor
+    return attach_lora(model, adapter, lora_layers, lora_r, lora_alpha), processor
 
 
-def attach_lora(model, adapter=None, lora_layers=2, lora_r=16):
+def attach_lora(model, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None):
     from peft import LoraConfig, PeftModel, get_peft_model
     for p in model.parameters():
         p.requires_grad_(False)
@@ -131,7 +131,7 @@ def attach_lora(model, adapter=None, lora_layers=2, lora_r=16):
     n = model.config.text_config.num_hidden_layers
     layers = "|".join(str(i) for i in range(n - lora_layers, n))
     target = rf".*language_model\.layers\.({layers})\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
-    cfg = LoraConfig(r=lora_r, lora_alpha=2 * lora_r, lora_dropout=0.05, target_modules=target, bias="none")
+    cfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha or lora_r, lora_dropout=0.05, target_modules=target, bias="none")
     model = get_peft_model(model, cfg)
     names = [n for n, p in model.named_parameters() if p.requires_grad]
     if not names:
@@ -162,18 +162,21 @@ def train(a):
     random.seed(a.seed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r)
+    model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r, lora_alpha=a.lora_alpha)
     model.print_trainable_parameters()
     train_items, val_items = mastr_items(a.mastr_root, "train"), mastr_items(a.mastr_root, "val")
     if a.limit:
         train_items, val_items = train_items[:a.limit], val_items[:max(2, a.limit // 4)]
     params = [p for p in model.parameters() if p.requires_grad]
+    print("kiểu dữ liệu tham số LoRA:", {str(p.dtype) for p in params}, flush=True)
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
     steps = a.epochs * math.ceil(len(train_items) / a.accum)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 20) * 0.5 * (1 + math.cos(math.pi * s / steps)))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(s, steps) / steps)))
     dev = next(p.device for p in params)
     log_path = out / "train_log.csv"
-    best, t0, step = -1.0, time.time(), 0
+    best, t0, step, skipped, bad_run = -1.0, time.time(), 0, 0, 0
+    recent = []  # loss của các ảnh gần nhất (để in và để phát hiện loss tăng vọt)
     for epoch in range(a.epochs):
         model.train()
         random.shuffle(train_items)
@@ -191,8 +194,19 @@ def train(a):
             logits = res.logits[:, :-1].float()
             target = ids[:, -n_ans:]
             loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), target.reshape(-1))
+            lv = loss.item()
+            # bỏ ảnh có loss không hữu hạn hoặc tăng vọt (> 5 lần trung vị 200 ảnh gần nhất) — chống phân kỳ ở FP16
+            ref = float(np.median(recent[-200:])) if len(recent) >= 50 else None
+            if not math.isfinite(lv) or (ref is not None and lv > 5 * ref + 0.05):
+                skipped += 1
+                bad_run += 1
+                if bad_run >= 50:
+                    raise SystemExit(f"dừng: 50 ảnh liên tiếp có loss bất thường (loss {lv:.3f}, trung vị {ref})")
+                continue
+            bad_run = 0
             (loss / a.accum).backward()
-            tot, n = tot + loss.item(), n + 1
+            recent.append(lv)
+            tot, n = tot + lv, n + 1
             if (k + 1) % a.accum == 0 or k + 1 == len(train_items):
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
@@ -200,14 +214,16 @@ def train(a):
                 opt.zero_grad(set_to_none=True)
                 step += 1
             if k % 100 == 0:
-                print(f"epoch {epoch} {k}/{len(train_items)} loss {tot / n:.4f} ({(time.time() - t0) / 60:.1f} min)",
-                      flush=True)
+                print(f"epoch {epoch} {k}/{len(train_items)} loss 100 ảnh gần nhất {np.mean(recent[-100:]):.4f} "
+                      f"· lr {sched.get_last_lr()[0]:.2e} · bỏ qua {skipped} ({(time.time() - t0) / 60:.1f} min)", flush=True)
             if a.time_limit_h and time.time() - t0 > a.time_limit_h * 3600:
                 break
-        acc, miou = evaluate_grid(model, processor, val_items)
+        acc, miou, frac, sample = evaluate_grid(model, processor, val_items)
         row = {"epoch": epoch, "loss": tot / max(n, 1), "val_cell_acc": acc, "val_cell_miou": miou,
+               "pred_obstacle": frac[0], "pred_water": frac[1], "pred_sky": frac[2], "skipped": skipped,
                "time_min": (time.time() - t0) / 60}
         print(" ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
+        print("câu trả lời mẫu (val, 3 dòng đầu):\n" + "\n".join(sample.splitlines()[:3]), flush=True)
         new = not log_path.exists()
         with log_path.open("a", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(row))
@@ -222,7 +238,8 @@ def train(a):
             print("dừng vì hết thời gian", flush=True)
             break
     (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers, "lora_r": a.lora_r,
-                                                     "epochs": a.epochs, "lr": a.lr, "accum": a.accum,
+                                                     "lora_alpha": a.lora_alpha or a.lora_r, "warmup": a.warmup,
+                                                     "epochs": a.epochs, "lr": a.lr, "accum": a.accum, "skipped": skipped,
                                                      "best_val_cell_miou": best, "grid": [GRID_H, GRID_W],
                                                      "minutes": (time.time() - t0) / 60}, indent=1))
 
@@ -240,9 +257,11 @@ def generate(model, processor, imgs, max_new=None):
 
 
 def evaluate_grid(model, processor, items, batch=8):
-    """Độ chính xác và mIoU trên ô lưới (val MaSTr1325) — chỉ để chọn checkpoint."""
+    """Độ chính xác, mIoU trên ô lưới (val MaSTr1325), tỉ lệ từng lớp dự đoán và một câu trả lời mẫu — để chọn
+    checkpoint và phát hiện sớm việc mô hình sụp về một lớp."""
     model.eval()
     conf = np.zeros((3, 3), np.int64)
+    sample = ""
     for s in range(0, len(items), batch):
         chunk = items[s:s + batch]
         imgs = [cv2.resize(read_rgb(ip), (IMG_W, IMG_H), interpolation=cv2.INTER_AREA) for ip, _ in chunk]
@@ -251,8 +270,10 @@ def evaluate_grid(model, processor, items, batch=8):
                                          interpolation=cv2.INTER_NEAREST))
             pr, _ = text_to_grid(txt)
             conf += np.bincount(gt.ravel() * 3 + pr.ravel(), minlength=9).reshape(3, 3)
+            sample = sample or txt
     iou = np.diag(conf) / np.maximum(conf.sum(0) + conf.sum(1) - np.diag(conf), 1)
-    return float(np.diag(conf).sum() / max(conf.sum(), 1)), float(iou.mean())
+    frac = conf.sum(0) / max(conf.sum(), 1)
+    return float(np.diag(conf).sum() / max(conf.sum(), 1)), float(iou.mean()), [float(x) for x in frac], sample
 
 
 # ---------------------------------------------------------------- dự đoán
@@ -359,10 +380,12 @@ def main():
     t.add_argument("--model", default=MODEL_ID)
     t.add_argument("--out", required=True)
     t.add_argument("--epochs", type=int, default=3)
-    t.add_argument("--lr", type=float, default=2e-4)
+    t.add_argument("--lr", type=float, default=5e-5)
+    t.add_argument("--warmup", type=int, default=50, help="số bước cập nhật tăng dần tốc độ học")
     t.add_argument("--accum", type=int, default=8)
     t.add_argument("--lora-layers", type=int, default=2)
     t.add_argument("--lora-r", type=int, default=16)
+    t.add_argument("--lora-alpha", type=int, help="mặc định bằng --lora-r (hệ số LoRA = 1)")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--limit", type=int)
     t.add_argument("--time-limit-h", type=float)
