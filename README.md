@@ -11,14 +11,18 @@ cùng dữ liệu** (MaSTr1325), thì độ chính xác và tốc độ trên be
 
 - **Mô hình:** `Qwen/Qwen3-VL-8B-Instruct` (ViT SigLIP-2 khoảng 0,4 tỉ tham số + mô hình ngôn ngữ Qwen3-8B, 36 lớp),
   nạp 4-bit NF4 để vừa một GPU T4.
-- **Đầu ra dạng chữ:** mô hình sinh lưới nhãn 24 × 32 ô, mỗi ô một chữ số (0 vật cản, 1 nước, 2 trời), mỗi hàng một
-  dòng. Bộ tách từ của Qwen tách từng chữ số thành một token, nên mỗi ảnh là 792 token. Lưới được phóng lên kích thước
-  ảnh (nearest) thành mask.
+- **Đầu ra dạng chữ:** mô hình sinh lưới nhãn 24 × 32 ô, mỗi hàng một dòng, ghi theo đoạn liên tiếp
+  `<lớp> <số ô>` từ trái sang phải, vd `sky 12, obstacle 3, water 17` (lớp: obstacle, water, sky). Trên MaSTr1325
+  câu trả lời dài trung vị 156 token (tối đa 352). Lưới được phóng lên kích thước ảnh (nearest) thành mask.
+- **Vì sao không ghi từng ô:** bản đầu ghi mỗi ô một chữ số (792 token/ảnh). Khoảng 95% chữ số trùng chữ số đứng trước,
+  nên mô hình học lối tắt "chép chữ số trước": loss khi huấn luyện thấp nhưng khi tự sinh thì ra toàn một lớp (trời) trên
+  mọi ảnh val. Ghi theo đoạn làm mỗi token đều mang thông tin, và dùng tên lớp bằng chữ mà mô hình đã biết nghĩa.
 - **Ảnh vào:** 384 × 512 (bội số 32 → 12 × 16 token ảnh sau khi ViT gộp 2 × 2 patch 16 px).
-- **QLoRA:** LoRA rank 16 chỉ ở **2 lớp cuối** của mô hình ngôn ngữ (attention + MLP, khoảng 2,4 triệu tham số học được).
-  ViT, bộ gộp và 34 lớp còn lại đóng băng.
+- **QLoRA:** LoRA rank 16 chỉ ở **4 lớp cuối** của mô hình ngôn ngữ (attention + MLP). ViT, bộ gộp và 32 lớp còn lại
+  đóng băng. Với 2 lớp cuối, mô hình không học được cách gắn câu trả lời với ảnh.
 - **Huấn luyện:** MaSTr1325 (1299 ảnh train, 26 ảnh val, cùng danh sách với WaRS), nhãn lưới = lớp chiếm đa số trong ô,
-  lật ngang ngẫu nhiên, loss chỉ trên phần câu trả lời, AdamW lr 2·10⁻⁴, 3 epoch, chọn checkpoint theo mIoU trên lưới
+  lật ngang ngẫu nhiên, loss chỉ trên phần câu trả lời, dòng khác dòng phía trên (chỗ đổi lớp theo chiều dọc) có trọng
+  số loss ×3, AdamW lr 5·10⁻⁵ (warmup 50 bước, cosine), 3 epoch, chọn checkpoint theo mIoU trên lưới
   của tập val.
 - **Đánh giá:** tập con MODS 12 sequence (1161 khung, `configs/mods_vlm_subset.txt`) bằng toolkit MODS chính thức
   (`tools/eval_mods.py`), cùng giao thức với bảng so sánh VLM trong WaRS. Đo cả thời gian một ảnh đơn lẻ và theo lô.
@@ -39,9 +43,9 @@ cùng dữ liệu** (MaSTr1325), thì độ chính xác và tốc độ trên be
 python3 -m venv third_party/.venv-mods
 third_party/.venv-mods/bin/pip install yacs scikit-image matplotlib prettytable colorama tqdm scipy opencv-python
 # tên thư mục chứa mask = tên phương pháp trong kết quả
-mkdir -p preds && ln -s "$PWD/<output Kaggle>/runs/qwen3vl8b_lora2/masks" preds/qwen3vl8b_lora2
-python tools/eval_mods.py --pred preds/qwen3vl8b_lora2 --mods-root ~/datasets/mods \
-    --sequences $(cat configs/mods_vlm_subset.txt) --out-json results/qwen3vl8b_lora2.json
+mkdir -p preds && ln -s "$PWD/<output Kaggle>/runs/qwen3vl8b_lora4_runs/masks" preds/qwen3vl8b_lora4_runs
+python tools/eval_mods.py --pred preds/qwen3vl8b_lora4_runs --mods-root ~/datasets/mods \
+    --sequences $(cat configs/mods_vlm_subset.txt) --out-json results/qwen3vl8b_lora4_runs.json
 ```
 
 ## Tự kiểm tra không cần GPU

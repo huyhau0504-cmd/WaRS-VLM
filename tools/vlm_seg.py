@@ -9,8 +9,10 @@
     # thử pipeline không cần GPU/mô hình thật (mô hình Qwen3-VL tí hon khởi tạo ngẫu nhiên)
     python tools/vlm_seg.py selftest --processor <thư mục processor Qwen3-VL>
 
-Định dạng câu trả lời: GRID_H dòng, mỗi dòng GRID_W chữ số (0 vật cản, 1 nước, 2 trời). Bộ tách từ của Qwen tách từng
-chữ số thành một token nên câu trả lời dài GRID_H·(GRID_W+1) token. Ảnh đưa vào mô hình là 384×512 (bội số 32 → lưới
+Định dạng câu trả lời: GRID_H dòng, mỗi dòng là các đoạn liên tiếp "<lớp> <số ô>" từ trái sang phải, tổng GRID_W ô,
+vd "sky 12, obstacle 3, water 17". Dùng tên lớp bằng chữ (mô hình đã biết nghĩa) và mã hóa theo đoạn để mỗi token mang
+thông tin: với lưới chữ số (bản trước), ~95% chữ số trùng chữ số đứng trước nên mô hình học lối tắt chép lại và sụp về
+một lớp. Loss có trọng số --change-weight cho các dòng khác dòng phía trên (chỗ đổi lớp theo chiều dọc). Ảnh đưa vào mô hình là 384×512 (bội số 32 → lưới
 token ảnh 12×16 của Qwen3-VL, patch 16 gộp 2×2). Nhãn lưới = lớp chiếm đa số trong ô (bỏ qua pixel không xác định).
 LoRA chỉ gắn vào --lora-layers lớp cuối của mô hình ngôn ngữ (attention + MLP); ViT, bộ gộp và các lớp khác đóng băng.
 """
@@ -34,9 +36,12 @@ MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
 IMG_H, IMG_W = 384, 512
 GRID_H, GRID_W = 24, 32
 PIXELS = {"shortest_edge": IMG_H * IMG_W, "longest_edge": IMG_H * IMG_W}  # tổng số pixel ảnh vào mô hình (giữ 384×512)
+NAMES = ("obstacle", "water", "sky")  # mã lớp 0, 1, 2
 PROMPT = (f"This image was taken from the bow of an unmanned surface vehicle. Divide it into a grid of {GRID_H} rows "
-          f"and {GRID_W} columns and label every cell: 0 = obstacle (anything that is not water or sky), 1 = water, "
-          f"2 = sky. Answer with exactly {GRID_H} lines of {GRID_W} digits.")
+          f"and {GRID_W} columns. For each row, from top to bottom, list the runs of cells from left to right as "
+          f"'<class> <count>', where class is sky, water or obstacle (anything that is not water or sky). "
+          f"Answer with exactly {GRID_H} lines; the counts on each line sum to {GRID_W}.")
+MAX_NEW = 640  # token tối đa của câu trả lời (thường ~150–300)
 
 
 # ---------------------------------------------------------------- lưới nhãn
@@ -55,22 +60,35 @@ def mask_to_grid(mask, gh=GRID_H, gw=GRID_W):
     return grid
 
 
+def row_to_text(row):
+    runs, j = [], 0
+    while j < len(row):
+        k = j
+        while k < len(row) and row[k] == row[j]:
+            k += 1
+        runs.append(f"{NAMES[int(row[j])]} {k - j}")
+        j = k
+    return ", ".join(runs)
+
+
 def grid_to_text(grid):
-    return "\n".join("".join(str(int(v)) for v in row) for row in grid)
+    return "\n".join(row_to_text(r) for r in grid)
 
 
 def text_to_grid(text, gh=GRID_H, gw=GRID_W):
-    """Câu trả lời → lưới gh×gw. Dòng thiếu/thừa chữ số được cắt hoặc lặp chữ số cuối; thiếu dòng → lặp dòng cuối;
-    không đọc được gì → toàn nước. Trả (lưới, số dòng hợp lệ đọc được)."""
-    rows = [re.sub(r"[^012]", "", ln) for ln in text.strip().splitlines()]
-    rows = [r for r in rows if r]
-    ok = sum(len(r) == gw for r in rows[:gh])
+    """Câu trả lời → lưới gh×gw. Dòng tổng số ô khác gw được cắt hoặc kéo dài bằng lớp cuối; thiếu dòng → lặp dòng
+    cuối; không đọc được gì → toàn nước. Trả (lưới, số dòng có tổng đúng gw)."""
+    rows, ok = [], 0
+    for ln in text.strip().splitlines():
+        runs = [(NAMES.index(c), int(n)) for c, n in re.findall(r"(obstacle|water|sky)\s*(\d+)", ln.lower())]
+        if not runs:
+            continue
+        r = [c for c, n in runs for _ in range(min(n, gw))]
+        ok += sum(n for _, n in runs) == gw and len(rows) < gh
+        rows.append((r + [r[-1]] * gw)[:gw])
     if not rows:
         return np.ones((gh, gw), np.uint8), 0
-    out = []
-    for r in rows[:gh]:
-        r = (r + r[-1] * gw)[:gw]
-        out.append([int(c) for c in r])
+    out = rows[:gh]
     while len(out) < gh:
         out.append(list(out[-1]))
     return np.array(out, np.uint8), ok
@@ -146,13 +164,22 @@ def build_messages(answer=None):
     return msgs
 
 
-def encode_train(processor, img, answer):
-    """Ảnh + câu trả lời → input của mô hình và số token câu trả lời (để chỉ tính loss trên phần đó)."""
+def encode_train(processor, img, grid, change_weight=1.0):
+    """Ảnh + lưới nhãn → input của mô hình, số token câu trả lời (chỉ tính loss trên phần đó) và trọng số loss từng
+    token câu trả lời: dòng khác dòng phía trên (và dòng đầu) nhân change_weight, phần còn lại 1."""
+    tok = processor.tokenizer
     prompt = processor.apply_chat_template(build_messages(), tokenize=False, add_generation_prompt=True)
-    full = prompt + answer + "<|im_end|>"
-    enc = processor(text=[full], images=[img], return_tensors="pt")
-    n_ans = len(processor.tokenizer(answer + "<|im_end|>", add_special_tokens=False)["input_ids"])
-    return enc, n_ans
+    answer = grid_to_text(grid)
+    enc = processor(text=[prompt + answer + "<|im_end|>"], images=[img], return_tensors="pt")
+    weights = []
+    for i, row in enumerate(grid):  # mỗi dòng tách token riêng (kèm "\n"); chữ cái đầu dòng không dính token trước
+        n = len(tok(row_to_text(row) + ("\n" if i + 1 < len(grid) else ""), add_special_tokens=False)["input_ids"])
+        weights += [change_weight if i == 0 or (row != grid[i - 1]).any() else 1.0] * n
+    weights.append(1.0)  # <|im_end|>
+    n_ans = len(tok(answer + "<|im_end|>", add_special_tokens=False)["input_ids"])
+    if n_ans != len(weights):
+        raise ValueError(f"tách token theo dòng không khớp cả câu: {len(weights)} ≠ {n_ans}")
+    return enc, n_ans, weights
 
 
 # ---------------------------------------------------------------- huấn luyện
@@ -186,14 +213,17 @@ def train(a):
             msk = cv2.resize(cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE), (IMG_W, IMG_H), interpolation=cv2.INTER_NEAREST)
             if random.random() < 0.5:  # lật ngang (augmentation duy nhất, áp cho cả nhãn)
                 img, msk = img[:, ::-1].copy(), msk[:, ::-1].copy()
-            enc, n_ans = encode_train(processor, img, grid_to_text(mask_to_grid(msk)))
+            enc, n_ans, wts = encode_train(processor, img, mask_to_grid(msk), a.change_weight)
             enc = {k2: v.to(dev) for k2, v in enc.items()}
             ids = enc["input_ids"]
             # chỉ tính logits ở n_ans+1 vị trí cuối (câu trả lời) → tiết kiệm bộ nhớ (vocab 152k)
             res = model(**enc, logits_to_keep=n_ans + 1)
             logits = res.logits[:, :-1].float()
             target = ids[:, -n_ans:]
-            loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), target.reshape(-1))
+            ce = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), target.reshape(-1),
+                                                   reduction="none")
+            wts = torch.tensor(wts, device=dev)
+            loss = (ce * wts).sum() / wts.sum()
             lv = loss.item()
             # bỏ ảnh có loss không hữu hạn hoặc tăng vọt (> 5 lần trung vị 200 ảnh gần nhất) — chống phân kỳ ở FP16
             ref = float(np.median(recent[-200:])) if len(recent) >= 50 else None
@@ -239,6 +269,7 @@ def train(a):
             break
     (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers, "lora_r": a.lora_r,
                                                      "lora_alpha": a.lora_alpha or a.lora_r, "warmup": a.warmup,
+                                                     "change_weight": a.change_weight, "format": "runs",
                                                      "epochs": a.epochs, "lr": a.lr, "accum": a.accum, "skipped": skipped,
                                                      "best_val_cell_miou": best, "grid": [GRID_H, GRID_W],
                                                      "minutes": (time.time() - t0) / 60}, indent=1))
@@ -252,7 +283,7 @@ def generate(model, processor, imgs, max_new=None):
     dev = next(model.parameters()).device
     enc = {k: v.to(dev) for k, v in enc.items()}
     with torch.no_grad():
-        gen = model.generate(**enc, max_new_tokens=max_new or GRID_H * (GRID_W + 1) + 8, do_sample=False)
+        gen = model.generate(**enc, max_new_tokens=max_new or MAX_NEW, do_sample=False)
     return processor.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
 
 
@@ -334,7 +365,9 @@ def selftest(a):
     import torch
     from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
     g = np.random.default_rng(0).integers(0, 3, (GRID_H, GRID_W)).astype(np.uint8)
-    assert (text_to_grid(grid_to_text(g))[0] == g).all()
+    assert (text_to_grid(grid_to_text(g))[0] == g).all() and text_to_grid(grid_to_text(g))[1] == GRID_H
+    bad, ok = text_to_grid("sky 40\nsky 10, Water 5\n\nobstacle 2 water 30")  # thừa/thiếu ô, viết hoa, thiếu dấu phẩy
+    assert ok == 1 and (bad[0] == 2).all() and (bad[1, 10:] == 1).all() and bad[2, 1] == 0 and (bad[3:] == bad[2]).all()
     m = np.full((IMG_H, IMG_W), 2, np.uint8)
     m[200:] = 1
     m[250:300, 100:200] = 0
@@ -342,8 +375,7 @@ def selftest(a):
     gr = mask_to_grid(m)
     assert gr[0, 0] == 2 and gr[-1, -1] == 1 and gr[17, 8] == 0, gr
     processor = AutoProcessor.from_pretrained(a.processor, size=PIXELS)
-    ids = processor.tokenizer(grid_to_text(g), add_special_tokens=False)["input_ids"]
-    assert len(ids) == GRID_H * (GRID_W + 1) - 1, f"chữ số không tách thành token riêng: {len(ids)} token"
+    print("ví dụ câu trả lời:", grid_to_text(gr).splitlines()[16:19])
     cfg = AutoConfig.from_pretrained(a.processor)
     t, v = cfg.text_config, cfg.vision_config
     t.num_hidden_layers, t.hidden_size, t.intermediate_size = 4, 64, 128
@@ -357,10 +389,11 @@ def selftest(a):
     print("tham số LoRA:", len(names), names[:2])
     assert all(re.search(r"layers\.(2|3)\.", n) for n in names)
     img = np.random.default_rng(1).integers(0, 255, (IMG_H, IMG_W, 3)).astype(np.uint8)
-    enc, n_ans = encode_train(processor, img, grid_to_text(g))
+    enc, n_ans, wts = encode_train(processor, img, gr, 3.0)
+    print("token câu trả lời:", n_ans, "· trọng số 3:", sum(w == 3.0 for w in wts))
     print("grid token ảnh:", enc["image_grid_thw"].tolist(), "tổng token:", enc["input_ids"].shape[1], "câu trả lời:", n_ans)
     assert enc["image_grid_thw"].tolist() == [[1, IMG_H // 16, IMG_W // 16]]
-    assert enc["input_ids"][0, -n_ans:].tolist() == processor.tokenizer(grid_to_text(g) + "<|im_end|>",
+    assert enc["input_ids"][0, -n_ans:].tolist() == processor.tokenizer(grid_to_text(gr) + "<|im_end|>",
                                                                         add_special_tokens=False)["input_ids"]
     res = model(**enc, logits_to_keep=n_ans + 1)
     loss = torch.nn.functional.cross_entropy(res.logits[:, :-1].reshape(-1, res.logits.shape[-1]),
@@ -383,7 +416,8 @@ def main():
     t.add_argument("--lr", type=float, default=5e-5)
     t.add_argument("--warmup", type=int, default=50, help="số bước cập nhật tăng dần tốc độ học")
     t.add_argument("--accum", type=int, default=8)
-    t.add_argument("--lora-layers", type=int, default=2)
+    t.add_argument("--lora-layers", type=int, default=4)
+    t.add_argument("--change-weight", type=float, default=3.0, help="trọng số loss của dòng khác dòng phía trên")
     t.add_argument("--lora-r", type=int, default=16)
     t.add_argument("--lora-alpha", type=int, help="mặc định bằng --lora-r (hệ số LoRA = 1)")
     t.add_argument("--seed", type=int, default=0)
