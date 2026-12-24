@@ -27,6 +27,20 @@ cùng dữ liệu** (MaSTr1325), thì độ chính xác và tốc độ trên be
 - **Đánh giá:** tập con MODS 12 sequence (1161 khung, `configs/mods_vlm_subset.txt`) bằng toolkit MODS chính thức
   (`tools/eval_mods.py`), cùng giao thức với bảng so sánh VLM trong WaRS. Đo cả thời gian một ảnh đơn lẻ và theo lô.
 
+## Kết quả (kết quả âm)
+
+Báo cáo đầy đủ: [docs/Bao_cao_WaRS-VLM.pdf](docs/Bao_cao_WaRS-VLM.pdf) (nguồn Typst `docs/bao_cao.typ`).
+
+| Lần chạy | Cách ghi | LoRA | mIoU lưới val | F1 MODS | F1 vùng nguy hiểm | Thời gian / ảnh (T4, lô 1) |
+|---|---|---|---|---|---|---|
+| V4 | chữ số | 2 lớp, lr 2e-4 | phân kỳ | | | |
+| V5 (`3b03cce`) | chữ số | 2 lớp | 16,8 % (toàn trời) | | | ≈ 73 s |
+| V6 (`4aa1c20`) | theo đoạn | 4 lớp | 28,2 % | 2,4 % | 3,7 % | 19,5 s |
+| eWaSR-Lite INT8 (Pi 5 + Hailo-8L) | mask | | | 92,9 % | 87,5 % | 0,044 s |
+
+V6 sinh 67 câu trả lời khác nhau cho 1161 khung MODS: đầu ra gần như không phụ thuộc vào ảnh. Với LoRA ở 2 hoặc 4 lớp cuối,
+Qwen3-VL-8B không học được phân đoạn mặt nước từ MaSTr1325. Chưa thử LoRA trên toàn bộ lớp ngôn ngữ.
+
 ## Chạy trên Kaggle
 
 1. Sửa `configs/run.yaml` nếu cần, push lên `main`.
