@@ -39,7 +39,8 @@ Báo cáo đầy đủ: [docs/Bao_cao_WaRS-VLM.pdf](docs/Bao_cao_WaRS-VLM.pdf) (
 | eWaSR-Lite INT8 (Pi 5 + Hailo-8L) | mask | | | 92,9 % | 87,5 % | 0,044 s |
 
 V6 sinh 67 câu trả lời khác nhau cho 1161 khung MODS: đầu ra gần như không phụ thuộc vào ảnh. Với LoRA ở 2 hoặc 4 lớp cuối,
-Qwen3-VL-8B không học được phân đoạn mặt nước từ MaSTr1325. Chưa thử LoRA trên toàn bộ lớp ngôn ngữ.
+Qwen3-VL-8B không học được phân đoạn mặt nước từ MaSTr1325. Lần chạy tiếp theo (`configs/run.yaml`, run
+`qwen3vl8b_loraall_merger`) gắn LoRA vào cả 36 lớp ngôn ngữ và bộ gộp token ảnh (`--lora-layers 36 --lora-merger`, lr 1e-4).
 
 ## Chạy trên Kaggle
 

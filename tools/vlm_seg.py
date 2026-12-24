@@ -127,7 +127,8 @@ def mods_frames(root, seq_ids):
 
 
 # ---------------------------------------------------------------- mô hình
-def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None, four_bit=True, device_map=None):
+def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None, lora_merger=False, four_bit=True,
+               device_map=None):
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
     kw = {"dtype": torch.float16, "device_map": device_map or {"": 0}}
@@ -137,18 +138,22 @@ def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None
                                                        bnb_4bit_use_double_quant=True)
     model = Qwen3VLForConditionalGeneration.from_pretrained(model_id, **kw)
     processor = AutoProcessor.from_pretrained(model_id, size=PIXELS)
-    return attach_lora(model, adapter, lora_layers, lora_r, lora_alpha), processor
+    return attach_lora(model, adapter, lora_layers, lora_r, lora_alpha, lora_merger), processor
 
 
-def attach_lora(model, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None):
+def attach_lora(model, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None, lora_merger=False):
+    """LoRA ở lora_layers lớp cuối của mô hình ngôn ngữ (≥ số lớp = toàn bộ); lora_merger thêm bộ gộp token ảnh
+    (merger chính + các deepstack merger, mỗi cái 2 lớp Linear)."""
     from peft import LoraConfig, PeftModel, get_peft_model
     for p in model.parameters():
         p.requires_grad_(False)
     if adapter:
         return PeftModel.from_pretrained(model, adapter, is_trainable=False)
     n = model.config.text_config.num_hidden_layers
-    layers = "|".join(str(i) for i in range(n - lora_layers, n))
+    layers = "|".join(str(i) for i in range(max(0, n - lora_layers), n))
     target = rf".*language_model\.layers\.({layers})\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
+    if lora_merger:
+        target = rf"({target}|.*visual\.(merger|deepstack_merger_list\.\d+)\.linear_fc(1|2))"
     cfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha or lora_r, lora_dropout=0.05, target_modules=target, bias="none")
     model = get_peft_model(model, cfg)
     names = [n for n, p in model.named_parameters() if p.requires_grad]
@@ -189,7 +194,8 @@ def train(a):
     random.seed(a.seed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r, lora_alpha=a.lora_alpha)
+    model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r, lora_alpha=a.lora_alpha,
+                                  lora_merger=a.lora_merger)
     model.print_trainable_parameters()
     train_items, val_items = mastr_items(a.mastr_root, "train"), mastr_items(a.mastr_root, "val")
     if a.limit:
@@ -267,7 +273,8 @@ def train(a):
         if a.time_limit_h and time.time() - t0 > a.time_limit_h * 3600:
             print("dừng vì hết thời gian", flush=True)
             break
-    (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers, "lora_r": a.lora_r,
+    (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers,
+                                                     "lora_merger": a.lora_merger, "lora_r": a.lora_r,
                                                      "lora_alpha": a.lora_alpha or a.lora_r, "warmup": a.warmup,
                                                      "change_weight": a.change_weight, "format": "runs",
                                                      "epochs": a.epochs, "lr": a.lr, "accum": a.accum, "skipped": skipped,
@@ -388,6 +395,11 @@ def selftest(a):
     names = [n for n, p in model.named_parameters() if p.requires_grad]
     print("tham số LoRA:", len(names), names[:2])
     assert all(re.search(r"layers\.(2|3)\.", n) for n in names)
+    full = attach_lora(Qwen3VLForConditionalGeneration(cfg).float(), lora_layers=99, lora_r=4, lora_merger=True)
+    fn = [n for n, p in full.named_parameters() if p.requires_grad]
+    assert {int(x) for x in re.findall(r"language_model\.layers\.(\d+)\.", " ".join(fn))} == set(range(4))
+    assert sum("merger" in n for n in fn) == 2 * 2 * (1 + len(v.deepstack_visual_indexes)), fn
+    print("LoRA toàn bộ + merger:", len(fn), "tensor")
     img = np.random.default_rng(1).integers(0, 255, (IMG_H, IMG_W, 3)).astype(np.uint8)
     enc, n_ans, wts = encode_train(processor, img, gr, 3.0)
     print("token câu trả lời:", n_ans, "· trọng số 3:", sum(w == 3.0 for w in wts))
@@ -416,7 +428,8 @@ def main():
     t.add_argument("--lr", type=float, default=5e-5)
     t.add_argument("--warmup", type=int, default=50, help="số bước cập nhật tăng dần tốc độ học")
     t.add_argument("--accum", type=int, default=8)
-    t.add_argument("--lora-layers", type=int, default=4)
+    t.add_argument("--lora-layers", type=int, default=4, help="số lớp cuối của mô hình ngôn ngữ có LoRA (36 = toàn bộ)")
+    t.add_argument("--lora-merger", action="store_true", help="gắn thêm LoRA vào bộ gộp token ảnh (merger)")
     t.add_argument("--change-weight", type=float, default=3.0, help="trọng số loss của dòng khác dòng phía trên")
     t.add_argument("--lora-r", type=int, default=16)
     t.add_argument("--lora-alpha", type=int, help="mặc định bằng --lora-r (hệ số LoRA = 1)")
