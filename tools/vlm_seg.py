@@ -37,16 +37,28 @@ IMG_H, IMG_W = 384, 512
 GRID_H, GRID_W = 24, 32
 PIXELS = {"shortest_edge": IMG_H * IMG_W, "longest_edge": IMG_H * IMG_W}  # tổng số pixel ảnh vào mô hình (giữ 384×512)
 NAMES = ("obstacle", "water", "sky")  # mã lớp 0, 1, 2
-PROMPT = (f"This image was taken from the bow of an unmanned surface vehicle. Divide it into a grid of {GRID_H} rows "
+PROMPT = ""
+
+
+def set_grid(gh, gw):
+    """Đặt kích thước lưới nhãn (mặc định 24×32; 12×16 = trùng lưới token ảnh của Qwen3-VL ở ảnh 384×512)."""
+    global GRID_H, GRID_W, PROMPT
+    GRID_H, GRID_W = gh, gw
+    PROMPT = (
+          f"This image was taken from the bow of an unmanned surface vehicle. Divide it into a grid of {GRID_H} rows "
           f"and {GRID_W} columns. For each row, from top to bottom, list the runs of cells from left to right as "
           f"'<class> <count>', where class is sky, water or obstacle (anything that is not water or sky). "
           f"Answer with exactly {GRID_H} lines; the counts on each line sum to {GRID_W}.")
+
+
+set_grid(GRID_H, GRID_W)
 MAX_NEW = 640  # token tối đa của câu trả lời (thường ~150–300)
 
 
 # ---------------------------------------------------------------- lưới nhãn
-def mask_to_grid(mask, gh=GRID_H, gw=GRID_W):
+def mask_to_grid(mask, gh=None, gw=None):
     """Mask mã lớp (0/1/2, khác = bỏ qua) → lưới gh×gw theo đa số trong từng ô; ô toàn pixel bỏ qua → 1 (nước)."""
+    gh, gw = gh or GRID_H, gw or GRID_W
     h, w = mask.shape
     grid = np.ones((gh, gw), np.uint8)
     ys = np.linspace(0, h, gh + 1).astype(int)
@@ -75,9 +87,10 @@ def grid_to_text(grid):
     return "\n".join(row_to_text(r) for r in grid)
 
 
-def text_to_grid(text, gh=GRID_H, gw=GRID_W):
+def text_to_grid(text, gh=None, gw=None):
     """Câu trả lời → lưới gh×gw. Dòng tổng số ô khác gw được cắt hoặc kéo dài bằng lớp cuối; thiếu dòng → lặp dòng
     cuối; không đọc được gì → toàn nước. Trả (lưới, số dòng có tổng đúng gw)."""
+    gh, gw = gh or GRID_H, gw or GRID_W
     rows, ok = [], 0
     for ln in text.strip().splitlines():
         runs = [(NAMES.index(c), int(n)) for c, n in re.findall(r"(obstacle|water|sky)\s*(\d+)", ln.lower())]
@@ -128,14 +141,17 @@ def mods_frames(root, seq_ids):
 
 # ---------------------------------------------------------------- mô hình
 def load_model(model_id, adapter=None, lora_layers=2, lora_r=16, lora_alpha=None, lora_merger=False, four_bit=True,
-               device_map=None):
+               vit_fp16=False, device_map=None):
+    """vit_fp16: chỉ nén 4-bit mô hình ngôn ngữ; ViT và bộ gộp token ảnh giữ FP16 (mặc định bitsandbytes nén mọi Linear
+    trừ lm_head)."""
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
     kw = {"dtype": torch.float16, "device_map": device_map or {"": 0}}
     if four_bit:
         kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                                        bnb_4bit_compute_dtype=torch.float16,
-                                                       bnb_4bit_use_double_quant=True)
+                                                       bnb_4bit_use_double_quant=True,
+                                                       llm_int8_skip_modules=["model.visual", "lm_head"] if vit_fp16 else None)
     model = Qwen3VLForConditionalGeneration.from_pretrained(model_id, **kw)
     processor = AutoProcessor.from_pretrained(model_id, size=PIXELS)
     return attach_lora(model, adapter, lora_layers, lora_r, lora_alpha, lora_merger), processor
@@ -194,8 +210,15 @@ def train(a):
     random.seed(a.seed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    set_grid(*a.grid)
     model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r, lora_alpha=a.lora_alpha,
-                                  lora_merger=a.lora_merger)
+                                  lora_merger=a.lora_merger, vit_fp16=a.vit_fp16)
+    if a.vit_fp16:
+        q = [n for n, m in model.named_modules() if "visual" in n and m.__class__.__name__ == "Linear4bit"]
+        if q:
+            raise SystemExit(f"{len(q)} lớp Linear của ViT vẫn bị nén 4-bit (vd {q[0]}): kiểm tra llm_int8_skip_modules")
+        print("ViT và bộ gộp token ảnh: FP16", flush=True)
+    meta = {"grid": [GRID_H, GRID_W], "vit_fp16": a.vit_fp16}  # predict đọc lại để dựng đúng lưới và cách nạp
     if a.grad_ckpt:  # chỉ lưu đầu vào mỗi lớp, tính lại khi lan truyền ngược (cần khi LoRA ở mọi lớp trên T4 16 GB)
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.print_trainable_parameters()
@@ -269,14 +292,17 @@ def train(a):
                 w.writeheader()
             w.writerow(row)
         model.save_pretrained(out / "adapter_last")
+        (out / "adapter_last" / "vlmseg.json").write_text(json.dumps(meta))
         if miou > best:
             best = miou
             model.save_pretrained(out / "adapter_best")
+            (out / "adapter_best" / "vlmseg.json").write_text(json.dumps(meta))
         if a.time_limit_h and time.time() - t0 > a.time_limit_h * 3600:
             print("dừng vì hết thời gian", flush=True)
             break
     (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers,
-                                                     "lora_merger": a.lora_merger, "grad_ckpt": a.grad_ckpt, "lora_r": a.lora_r,
+                                                     "lora_merger": a.lora_merger, "grad_ckpt": a.grad_ckpt,
+                                                     "vit_fp16": a.vit_fp16, "lora_r": a.lora_r,
                                                      "lora_alpha": a.lora_alpha or a.lora_r, "warmup": a.warmup,
                                                      "change_weight": a.change_weight, "format": "runs",
                                                      "epochs": a.epochs, "lr": a.lr, "accum": a.accum, "skipped": skipped,
@@ -322,7 +348,11 @@ def predict(a):
     import torch
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    model, processor = load_model(a.model, adapter=a.adapter)
+    meta_p = Path(a.adapter) / "vlmseg.json"  # adapter cũ (V5, V6) không có file này: lưới 24×32, ViT 4-bit
+    meta = json.loads(meta_p.read_text()) if meta_p.exists() else {"grid": [24, 32], "vit_fp16": False}
+    set_grid(*meta["grid"])
+    print("lưới", meta["grid"], "· ViT FP16" if meta["vit_fp16"] else "· ViT 4-bit", flush=True)
+    model, processor = load_model(a.model, adapter=a.adapter, vit_fp16=meta["vit_fp16"])
     model.eval()
     if a.mods_root:
         seq_ids = [int(x) for x in Path(a.sequences_file).read_text().split()]
@@ -386,6 +416,12 @@ def selftest(a):
     assert gr[0, 0] == 2 and gr[-1, -1] == 1 and gr[17, 8] == 0, gr
     processor = AutoProcessor.from_pretrained(a.processor, size=PIXELS)
     print("ví dụ câu trả lời:", grid_to_text(gr).splitlines()[16:19])
+    set_grid(12, 16)
+    g2 = mask_to_grid(m)
+    assert g2.shape == (12, 16) and g2[0, 0] == 2 and g2[-1, -1] == 1 and (text_to_grid(grid_to_text(g2))[0] == g2).all()
+    assert "12 rows" in PROMPT and "sum to 16" in PROMPT
+    print("lưới 12×16:", grid_to_text(g2).splitlines()[7:10])
+    set_grid(24, 32)
     cfg = AutoConfig.from_pretrained(a.processor)
     t, v = cfg.text_config, cfg.vision_config
     t.num_hidden_layers, t.hidden_size, t.intermediate_size = 4, 64, 128
@@ -437,6 +473,8 @@ def main():
     t.add_argument("--lora-r", type=int, default=16)
     t.add_argument("--lora-alpha", type=int, help="mặc định bằng --lora-r (hệ số LoRA = 1)")
     t.add_argument("--grad-ckpt", action="store_true", help="gradient checkpointing (giảm bộ nhớ, chậm hơn ~30 %%)")
+    t.add_argument("--grid", type=int, nargs=2, default=[24, 32], metavar=("H", "W"), help="kích thước lưới nhãn")
+    t.add_argument("--vit-fp16", action="store_true", help="không nén ViT và bộ gộp token ảnh (chỉ nén mô hình ngôn ngữ)")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--limit", type=int)
     t.add_argument("--time-limit-h", type=float)

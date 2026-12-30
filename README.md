@@ -36,11 +36,13 @@ Báo cáo đầy đủ: [docs/Bao_cao_WaRS-VLM.pdf](docs/Bao_cao_WaRS-VLM.pdf) (
 | V4 | chữ số | 2 lớp, lr 2e-4 | phân kỳ | | | |
 | V5 (`3b03cce`) | chữ số | 2 lớp | 16,8 % (toàn trời) | | | ≈ 73 s |
 | V6 (`4aa1c20`) | theo đoạn | 4 lớp | 28,2 % | 2,4 % | 3,7 % | 19,5 s |
+| V7 (`f9eaad9`) | theo đoạn | 36 lớp + bộ gộp | hết bộ nhớ GPU | | | |
 | eWaSR-Lite INT8 (Pi 5 + Hailo-8L) | mask | | | 92,9 % | 87,5 % | 0,044 s |
 
 V6 sinh 67 câu trả lời khác nhau cho 1161 khung MODS: đầu ra gần như không phụ thuộc vào ảnh. Với LoRA ở 2 hoặc 4 lớp cuối,
-Qwen3-VL-8B không học được phân đoạn mặt nước từ MaSTr1325. Lần chạy tiếp theo (`configs/run.yaml`, run
-`qwen3vl8b_loraall_merger`) gắn LoRA vào cả 36 lớp ngôn ngữ và bộ gộp token ảnh (`--lora-layers 36 --lora-merger`, lr 1e-4).
+V4–V6 chưa đủ để kết luận VLM không phân đoạn được: so với Text4Seg, các lần chạy này tinh chỉnh quá ít lớp, huấn luyện
+quá ít, và nén cả ViT xuống 4-bit. V7 (LoRA 36 lớp + bộ gộp) hết bộ nhớ GPU. V8 (`configs/run.yaml`) theo cấu hình của
+Text4Seg: LoRA mọi lớp + bộ gộp, r 64, α 128, lr 2e-4, ViT FP16, lưới 12 × 16, gradient checkpointing, tối đa 8 epoch.
 
 ## Chạy trên Kaggle
 
@@ -87,9 +89,11 @@ python tools/vlm_seg.py selftest --processor <thư mục chứa config.json, tok
 
 ## Giới hạn cần ghi rõ khi so sánh
 
-- Lưới 24 × 32 ô: mỗi ô khoảng 40 × 40 px ở ảnh MODS gốc 1278 × 958, nên vật nhỏ hơn một ô bị mất.
-- 3 epoch LoRA so với 100 epoch của mạng chuyên dụng (thường đủ cho LoRA trên mô hình đã huấn luyện trước, nhưng khác
-  giao thức).
+- Lưới 24 × 32 ô (V4–V7): mỗi ô khoảng 40 × 40 px ở ảnh MODS gốc 1278 × 958; lưới 12 × 16 (V8): khoảng 80 × 80 px. Vật
+  nhỏ hơn một ô bị mất.
+- Lượng huấn luyện rất nhỏ: V6 chỉ có 1299 ảnh × 3 epoch, khoảng 3,9 nghìn lượt mẫu. Text4Seg (Lan và cs., ICLR 2025),
+  công trình cũng cho VLM sinh mask dạng chữ, dùng 800 nghìn mẫu × 5 epoch, LoRA r 64 ở mọi lớp. V8 làm theo cấu hình
+  LoRA của Text4Seg nhưng vẫn chỉ có MaSTr1325.
 - Thời gian đo trên GPU T4, không phải thiết bị nhúng.
 
 ## Dữ liệu và trích dẫn

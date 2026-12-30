@@ -1,7 +1,9 @@
-name: qwen3vl8b_loraall_merger
+# V8: cấu hình theo Text4Seg (ICLR 2025): LoRA mọi lớp ngôn ngữ + bộ gộp token ảnh, r 64, α 128, lr 2e-4;
+# ViT và bộ gộp giữ FP16; lưới 12×16 = lưới token ảnh; huấn luyện nhiều epoch nhất có thể trong giới hạn 12 h của Kaggle.
+name: qwen3vl8b_loraall_r64_g12x16
 pip: ["transformers>=4.57", "accelerate", "peft", "bitsandbytes"]
-train_hours: 6.0
-train_args: ["--epochs", "3", "--lora-layers", "36", "--lora-merger", "--grad-ckpt", "--lora-r", "16", "--lr", "1e-4", "--warmup", "50",
-             "--change-weight", "3"]
+train_hours: 9.0
+train_args: ["--epochs", "8", "--lora-layers", "36", "--lora-merger", "--lora-r", "64", "--lora-alpha", "128",
+             "--lr", "2e-4", "--warmup", "50", "--grid", "12", "16", "--vit-fp16", "--grad-ckpt", "--change-weight", "3"]
 predict_args: ["--batch", "8", "--time-n", "10"]
 sequences_file: configs/mods_vlm_subset.txt
