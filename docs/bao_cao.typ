@@ -39,8 +39,9 @@
   hình viết thành chữ, sau đó được đổi lại thành mask. Đã chạy 4 lần trên Kaggle (V4–V7). Lần tốt nhất có kết quả (V6,
   LoRA 4 lớp cuối) đạt mIoU 28,2 % trên lưới của tập val. Trên tập con 12 sequence của benchmark MODS, F1 phát hiện vật
   cản của V6 là 2,4 %, so với 92,9 % của eWaSR-Lite INT8 trên Raspberry Pi 5 + Hailo-8L. V7 gắn LoRA vào cả 36 lớp ngôn
-  ngữ và bộ gộp token ảnh, nhưng hết bộ nhớ GPU ở bước lan truyền ngược đầu tiên. Bản sửa dùng gradient checkpointing đã
-  sẵn sàng để chạy lại.
+  ngữ và bộ gộp token ảnh, nhưng hết bộ nhớ GPU ở bước lan truyền ngược đầu tiên. So với Text4Seg @text4seg, công trình
+  cũng cho VLM sinh mask dạng chữ, các lần chạy V4–V6 tinh chỉnh quá ít lớp, huấn luyện quá ít và nén cả ViT xuống 4-bit.
+  Vì vậy kết quả hiện tại chưa đủ để kết luận VLM không phân đoạn được. V8 chạy theo cấu hình LoRA của Text4Seg.
 ]
 
 = Mục tiêu
@@ -167,7 +168,8 @@ câu trả lời. Một kịch bản thứ hai chạy trọn hàm huấn luyện
     [4], [Phân tích nguyên nhân sụp (lối tắt chép chữ số trước). Đổi sang ghi theo đoạn, thêm trọng số loss ở dòng đổi lớp, LoRA 4 lớp cuối.],
     [5], [V6: hết sụp về một lớp, mIoU lưới val 28,2 %. Chấm trên MODS: F1 2,4 %. Phân tích 1161 câu trả lời.],
     [6], [Thêm LoRA cho toàn bộ lớp và bộ gộp token ảnh. V7: hết bộ nhớ GPU ở bước lan truyền ngược đầu tiên.],
-    [7], [Thêm gradient checkpointing (`--grad-ckpt`), kiểm tra trên CPU. Chờ chạy lại trên Kaggle (V8).],
+    [7], [Thêm gradient checkpointing (`--grad-ckpt`), kiểm tra trên CPU.],
+    [8], [So sánh với Text4Seg, tìm ra các chỗ cấu hình sai (mục 6.2). V8: LoRA mọi lớp + bộ gộp, r 64, α 128, lr 2 · 10#super[−4], ViT FP16, lưới 12 × 16, tối đa 8 epoch. Đang chạy.],
   ),
   caption: [Các bước đã làm, theo thứ tự.],
 )
@@ -220,6 +222,27 @@ activation của cả 36 lớp, vượt 14,5 GB của T4. Bản sửa bật grad
     lấy từ báo cáo VLM trước. Ở các dòng này hộp bao được tô thành mask vật cản trước khi chấm.],
 )
 
+== Mức trần do lưới
+
+VLM chỉ ghi được lưới thô, nên ngay cả khi đoán đúng mọi ô, F1 trên MODS vẫn thấp hơn mask đầy đủ. Để đo phần mất này, mask
+của eWaSR-Lite INT8 được thu về lưới theo đúng cách tạo nhãn huấn luyện VLM (lớp đa số trong mỗi ô), phóng lại kích thước
+cũ rồi chấm bằng toolkit MODS (`tools/grid_upper_bound.py`).
+
+#figure(
+  table(columns: (1.6fr, auto, auto, auto),
+    [Mask], [F1 (%)], [F1 vùng nguy hiểm (%)], [RMSE mép nước (px)],
+    [eWaSR-Lite INT8, đầy đủ], [92,9], [87,5], [],
+    [eWaSR-Lite INT8 thu về lưới 24 × 32 (V4–V7)], [76,6], [67,8], [81],
+    [eWaSR-Lite INT8 thu về lưới 12 × 16 (V8)], [70,2], [63,9], [224],
+    [V6 (Qwen3-VL-8B, lưới 24 × 32)], [2,4], [3,7], [544],
+  ),
+  caption: [Mức trần do lưới trên cùng tập con MODS (12 sequence, 1161 khung).],
+)
+
+Lưới 24 × 32 làm mất 16,3 điểm F1, lưới 12 × 16 làm mất 22,7 điểm, chủ yếu do bỏ sót vật nhỏ hơn một ô. V6 đạt 2,4 % so với mức
+trần 76,6 %, nên thất bại của V6 nằm ở mô hình chứ không ở lưới. Khi so VLM với eWaSR-Lite, cần đọc kết quả VLM so với mức
+trần này, bên cạnh so với mask đầy đủ.
+
 Chi tiết của V6 theo toolkit MODS:
 - Vật cản: 90 phát hiện đúng, 817 báo động sai, 6494 bỏ sót. Precision 9,9 %, recall 1,4 %.
 - Vùng nguy hiểm (vật trong 15 m): 23 đúng, 813 sai, 401 sót.
@@ -239,6 +262,8 @@ Ba dấu hiệu cho thấy đầu ra của V6 gần như không phụ thuộc v�
 
 = Phân tích
 
+== Điều kết luận được từ V4–V6
+
 Dữ liệu ở trên cho phép kết luận chắc về những điểm sau:
 - Cách ghi lưới bằng chữ số gây lối tắt "chép chữ số trước". Đổi sang ghi theo đoạn đã bỏ được hiện tượng sụp về một lớp
   (V5 so với V6).
@@ -246,11 +271,37 @@ Dữ liệu ở trên cho phép kết luận chắc về những điểm sau:
   tổng đúng 32 ô. Nhưng mô hình không học được nội dung câu trả lời theo ảnh: loss dừng ở 0,39, mIoU val 28 %, và chỉ có
   67 câu trả lời khác nhau.
 
-Những điểm chưa tách được:
-- Thất bại do số lớp tinh chỉnh quá ít, hay do cách bắt VLM sinh mask dạng chữ. V8 (LoRA toàn bộ lớp + bộ gộp) sẽ trả lời
-  câu này.
-- Ảnh hưởng của số epoch. eWaSR-Lite cần khoảng 29–42 epoch để đạt 99 % mIoU val (log của dự án WaRS), còn các lần chạy
-  VLM chỉ có 3 epoch. Tuy vậy, loss của V6 không giảm nữa từ giữa epoch 1.
+== So sánh với Text4Seg: các chỗ cấu hình sai
+
+Text4Seg @text4seg cũng biến mask thành chữ: mỗi ô của lưới 16 × 16 được ghi bằng tên lớp, và mỗi hàng được nén theo đoạn
+(R-RLE), gần giống cách ghi của V6. Với cách này, Text4Seg đạt cIoU khoảng 69–71 % trên RefCOCO mà không cần SAM làm mịn
+mask. Như vậy VLM sinh mask dạng chữ là khả thi. Bảng dưới so cấu hình của hai bên.
+
+#figure(
+  table(columns: (auto, 1fr, 1fr), align: (left, left, left),
+    [], [Text4Seg], [Đồ án (V6)],
+    [Vị trí LoRA], [mọi lớp Linear của mô hình ngôn ngữ và bộ nối ảnh–chữ], [4 lớp cuối],
+    [Rank, tham số học được], [r 64, α 128, khoảng 160 triệu (khoảng 2 %)], [r 16, α 16, 4,8 triệu (0,055 %)],
+    [Dữ liệu × epoch], [800 nghìn mẫu × 5 epoch (khoảng 4 triệu lượt)], [1299 ảnh × 3 epoch (khoảng 3,9 nghìn lượt)],
+    [Tốc độ học], [2 · 10#super[−4]], [5 · 10#super[−5]],
+    [Độ chính xác số], [FP16, ViT không nén], [mô hình ngôn ngữ và cả ViT nén 4-bit],
+    [Lưới], [16 × 16], [24 × 32],
+  ),
+  caption: [Cấu hình của Text4Seg (mục 4.1 và phụ lục A.2 của bài báo) so với V6.],
+)
+
+Từ bảng này, các lần chạy V4–V6 có bốn chỗ sai về cấu hình:
++ Lượng huấn luyện ít hơn Text4Seg khoảng 1000 lần. README cũ ghi "3 epoch thường đủ cho LoRA"; nhận định này không có căn
+  cứ và đã được sửa.
++ Sau khi V4 phân kỳ, tốc độ học giảm 4 lần và α giảm 2 lần, tức bước cập nhật nhỏ đi khoảng 8 lần, trong khi nguyên nhân
+  phân kỳ chưa được tìm. Loss của V6 đứng ở 0,39 có thể do học quá chậm; điểm này chưa kiểm chứng.
++ bitsandbytes mặc định nén mọi lớp Linear trừ `lm_head`, nên ViT và bộ gộp token ảnh cũng bị nén 4-bit. Phần nhìn ảnh mất độ
+  chính xác. Từ V8, ViT và bộ gộp giữ FP16 (`--vit-fp16`).
++ Lưới 24 × 32 dài hơn và khó hơn lưới 16 × 16 của Text4Seg. V8 dùng lưới 12 × 16, trùng lưới token ảnh của Qwen3-VL ở ảnh
+  384 × 512, nên mỗi ô ứng với đúng một token ảnh.
+
+Giới hạn "chỉ tinh chỉnh 1–2 lớp cuối" là yêu cầu của đề bài, không phải lỗi. Tuy vậy, Text4Seg gắn LoRA vào mọi lớp. Dữ liệu
+vẫn là điểm chênh lớn nhất: V8 làm theo cấu hình LoRA của Text4Seg nhưng chỉ có 1299 ảnh MaSTr1325.
 
 Về chi phí: V6 chậm hơn eWaSR-Lite khoảng 440 lần ở chế độ một ảnh (19,5 s trên GPU T4 so với 0,044 s trên Raspberry
 Pi 5 + Hailo-8L). Mỗi ảnh cần sinh khoảng 150–350 token, và mỗi token là một lượt chạy cả 36 lớp của Qwen3-8B. Mô hình 8 tỉ
@@ -266,18 +317,20 @@ tham số không chạy được trên Hailo-8L.
 
 = Kết luận và việc tiếp theo
 
-Qwen3-VL-8B tinh chỉnh QLoRA ở 2 hoặc 4 lớp cuối không học được phân đoạn vật cản / nước / trời từ MaSTr1325. Lần chạy tốt
+Với cấu hình của V4–V6, Qwen3-VL-8B không học được phân đoạn vật cản / nước / trời từ MaSTr1325. Lần chạy tốt
 nhất (V6) đạt mIoU lưới val 28,2 % và F1 2,4 % trên tập con MODS. eWaSR-Lite INT8 trên Raspberry Pi 5 + Hailo-8L đạt
 F1 92,9 % và nhanh hơn khoảng 440 lần. Cách mã hóa mask thành chữ ảnh hưởng trực tiếp tới việc huấn luyện: ghi từng ô một
 ký tự làm mô hình sụp về một lớp, ghi theo đoạn thì không. Với bài toán an toàn thời gian thực trên thuyền, mạng phân
 đoạn chuyên dụng vẫn là lựa chọn phù hợp.
 
-Việc tiếp theo là chạy V8: LoRA toàn bộ 36 lớp + bộ gộp, có gradient checkpointing, ước tính 4–5 giờ trên Kaggle. Nếu V8
-vẫn thấp, nguyên nhân nằm ở cách bắt VLM sinh mask dạng chữ chứ không ở số lớp tinh chỉnh.
+So với Text4Seg, cấu hình này tinh chỉnh quá ít lớp, huấn luyện quá ít và nén cả ViT, nên chưa trả lời được VLM có phân
+đoạn được hay không. V8 sửa ba chỗ cấu hình (LoRA mọi lớp với r 64, ViT FP16, lưới 12 × 16) và huấn luyện tối đa 8 epoch
+trong giới hạn 12 giờ của Kaggle. Nếu V8 vẫn thấp, nguyên nhân còn lại chủ yếu là lượng dữ liệu (1299 ảnh so với 800 nghìn
+mẫu của Text4Seg).
 
 = Chạy lại
 
-Commit của từng lần chạy: V5 `3b03cce`, V6 `4aa1c20`, V7 `f9eaad9`, V8 `6c4bd8a`.
+Commit của từng lần chạy: V5 `3b03cce`, V6 `4aa1c20`, V7 `f9eaad9`, V8 `ea2da58`.
 
 ```bash
 # Kaggle: notebook từ notebooks/kaggle_vlmseg.ipynb, Add Input mastr1325 + mods-vlm-subset, GPU T4 x2, Internet On
@@ -304,5 +357,10 @@ Output mỗi lần chạy gồm `train_log.csv`, `adapter_best/`, `masks/<seq>/<
   cùng cấu hình chưa chắc thay đổi kết quả. Số lớp có LoRA là biến được kiểm tra trước.
 / Sao 4-bit?: Qwen3-VL-8B ở FP16 cần khoảng 17 GB cho trọng số, lớn hơn 14,5 GB của T4. Ở 4-bit NF4 các lớp Linear
   chiếm khoảng một phần tư, phần còn lại (embedding, lớp ra) giữ FP16.
+/ Có làm sai không?: Có, về cấu hình (mục 6.2): tinh chỉnh quá ít lớp, huấn luyện quá ít, giảm tốc độ học quá nhiều sau
+  V4 và để ViT bị nén 4-bit. Code đã được kiểm tra: nhãn đổi qua lại mask ↔ chữ khớp 100 %, loss tính đúng vị trí, ảnh vào
+  đúng 192 token. V8 sửa các chỗ cấu hình này.
 / So với VLM nguyên bản thì sao?: VLM nguyên bản (báo cáo trước) phát hiện vật cản bằng hộp bao, đạt F1 71–92 %. Bắt VLM
   sinh mask dạng chữ khó hơn nhiều so với gọi tên và khoanh hộp vật thể.
+
+#bibliography("refs.yml", title: "Tài liệu tham khảo")

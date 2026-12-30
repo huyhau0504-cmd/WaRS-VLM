@@ -1,0 +1,9 @@
+text4seg:
+  type: article
+  title: "Text4Seg: Reimagining Image Segmentation as Text Generation"
+  author: ["Lan, Mengcheng", "Chen, Chaofeng", "Zhou, Yue", "Xu, Jiaxing", "Ke, Yiping", "Wang, Xinjiang", "Feng, Litong", "Zhang, Wayne"]
+  date: 2025
+  parent:
+    type: proceedings
+    title: International Conference on Learning Representations (ICLR)
+  url: https://arxiv.org/abs/2410.09855
