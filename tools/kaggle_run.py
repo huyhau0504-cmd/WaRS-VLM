@@ -50,7 +50,8 @@ def run(cmd, log, env=None):
 
 
 def gpu_env(i):
-    return dict(os.environ, CUDA_VISIBLE_DEVICES=str(i), PYTHONUNBUFFERED="1")
+    return dict(os.environ, CUDA_VISIBLE_DEVICES=str(i), PYTHONUNBUFFERED="1",
+                PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
 
 
 def main():

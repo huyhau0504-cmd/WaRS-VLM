@@ -196,6 +196,8 @@ def train(a):
     out.mkdir(parents=True, exist_ok=True)
     model, processor = load_model(a.model, lora_layers=a.lora_layers, lora_r=a.lora_r, lora_alpha=a.lora_alpha,
                                   lora_merger=a.lora_merger)
+    if a.grad_ckpt:  # chỉ lưu đầu vào mỗi lớp, tính lại khi lan truyền ngược (cần khi LoRA ở mọi lớp trên T4 16 GB)
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.print_trainable_parameters()
     train_items, val_items = mastr_items(a.mastr_root, "train"), mastr_items(a.mastr_root, "val")
     if a.limit:
@@ -274,7 +276,7 @@ def train(a):
             print("dừng vì hết thời gian", flush=True)
             break
     (out / "train_info.json").write_text(json.dumps({"model": a.model, "lora_layers": a.lora_layers,
-                                                     "lora_merger": a.lora_merger, "lora_r": a.lora_r,
+                                                     "lora_merger": a.lora_merger, "grad_ckpt": a.grad_ckpt, "lora_r": a.lora_r,
                                                      "lora_alpha": a.lora_alpha or a.lora_r, "warmup": a.warmup,
                                                      "change_weight": a.change_weight, "format": "runs",
                                                      "epochs": a.epochs, "lr": a.lr, "accum": a.accum, "skipped": skipped,
@@ -290,7 +292,8 @@ def generate(model, processor, imgs, max_new=None):
     dev = next(model.parameters()).device
     enc = {k: v.to(dev) for k, v in enc.items()}
     with torch.no_grad():
-        gen = model.generate(**enc, max_new_tokens=max_new or MAX_NEW, do_sample=False)
+        gen = model.generate(**enc, max_new_tokens=max_new or MAX_NEW, do_sample=False,
+                             use_cache=True)
     return processor.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
 
 
@@ -433,6 +436,7 @@ def main():
     t.add_argument("--change-weight", type=float, default=3.0, help="trọng số loss của dòng khác dòng phía trên")
     t.add_argument("--lora-r", type=int, default=16)
     t.add_argument("--lora-alpha", type=int, help="mặc định bằng --lora-r (hệ số LoRA = 1)")
+    t.add_argument("--grad-ckpt", action="store_true", help="gradient checkpointing (giảm bộ nhớ, chậm hơn ~30 %%)")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--limit", type=int)
     t.add_argument("--time-limit-h", type=float)
